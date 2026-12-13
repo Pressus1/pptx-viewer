@@ -1,726 +1,732 @@
-mod pptx_meta;
-mod renderer;
+mod canvas;
+mod font_store;
+mod ooxml;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process;
 
-use eframe::egui;
-use pptx_meta::DeckMeta;
-use renderer::{load_pptx, LoadedDeck};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-const TRANSITION_DURATION: Duration = Duration::from_millis(220);
+use canvas::{dump_slide_ppm, render_slide_banded, slide_viewport, OverlayOpts};
+use font_store::FontPaths;
+use ooxml::{DeckIndex, SlideEdits};
 
-fn install_cyrillic_font(ctx: &egui::Context) {
-    let candidates = [
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-    ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "system_cyrillic".to_owned(),
-                egui::FontData::from_owned(bytes),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "system_cyrillic".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("system_cyrillic".to_owned());
-            ctx.set_fonts(fonts);
-            break;
-        }
+// Standard X11 keysyms (zero libxkbcommon dependency!)
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_RETURN: u32 = 0xff0d;
+const XK_ESCAPE: u32 = 0xff1b;
+const XK_DELETE: u32 = 0xffff;
+const XK_HOME: u32 = 0xff50;
+const XK_LEFT: u32 = 0xff51;
+const XK_UP: u32 = 0xff52;
+const XK_RIGHT: u32 = 0xff53;
+const XK_DOWN: u32 = 0xff54;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_END: u32 = 0xff57;
+const XK_F11: u32 = 0xffc8;
+const XK_SPACE: u32 = 0x0020;
+
+fn keysym_to_char(sym: u32) -> Option<char> {
+    if (0x0020..=0x007e).contains(&sym) {
+        return char::from_u32(sym);
+    }
+    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
+        return char::from_u32(sym - 0x0100_0000);
+    }
+    // Standard X11 Cyrillic keysyms (KOI8-R order in X11 keysymdef.h)
+    match sym {
+        0x06a3 => Some('ё'),
+        0x06b3 => Some('Ё'),
+        0x06c0 => Some('ю'),
+        0x06c1 => Some('а'),
+        0x06c2 => Some('б'),
+        0x06c3 => Some('ц'),
+        0x06c4 => Some('д'),
+        0x06c5 => Some('е'),
+        0x06c6 => Some('ф'),
+        0x06c7 => Some('г'),
+        0x06c8 => Some('х'),
+        0x06c9 => Some('и'),
+        0x06ca => Some('й'),
+        0x06cb => Some('к'),
+        0x06cc => Some('л'),
+        0x06cd => Some('м'),
+        0x06ce => Some('н'),
+        0x06cf => Some('о'),
+        0x06d0 => Some('п'),
+        0x06d1 => Some('я'),
+        0x06d2 => Some('р'),
+        0x06d3 => Some('с'),
+        0x06d4 => Some('т'),
+        0x06d5 => Some('у'),
+        0x06d6 => Some('ж'),
+        0x06d7 => Some('в'),
+        0x06d8 => Some('ь'),
+        0x06d9 => Some('ы'),
+        0x06da => Some('з'),
+        0x06db => Some('ш'),
+        0x06dc => Some('э'),
+        0x06dd => Some('щ'),
+        0x06de => Some('ч'),
+        0x06df => Some('ъ'),
+        0x06e0 => Some('Ю'),
+        0x06e1 => Some('А'),
+        0x06e2 => Some('Б'),
+        0x06e3 => Some('Ц'),
+        0x06e4 => Some('Д'),
+        0x06e5 => Some('Е'),
+        0x06e6 => Some('Ф'),
+        0x06e7 => Some('Г'),
+        0x06e8 => Some('Х'),
+        0x06e9 => Some('И'),
+        0x06ea => Some('Й'),
+        0x06eb => Some('К'),
+        0x06ec => Some('Л'),
+        0x06ed => Some('М'),
+        0x06ee => Some('Н'),
+        0x06ef => Some('О'),
+        0x06f0 => Some('П'),
+        0x06f1 => Some('Я'),
+        0x06f2 => Some('Р'),
+        0x06f3 => Some('С'),
+        0x06f4 => Some('Т'),
+        0x06f5 => Some('У'),
+        0x06f6 => Some('Ж'),
+        0x06f7 => Some('В'),
+        0x06f8 => Some('Ь'),
+        0x06f9 => Some('Ы'),
+        0x06fa => Some('З'),
+        0x06fb => Some('Ш'),
+        0x06fc => Some('Э'),
+        0x06fd => Some('Щ'),
+        0x06fe => Some('Ч'),
+        0x06ff => Some('Ъ'),
+        _ => None,
     }
 }
 
-fn configure_visuals(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(18, 19, 22);
-    visuals.panel_fill = egui::Color32::from_rgb(24, 26, 31);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(12, 13, 15);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(155, 67, 47);
-    visuals.selection.stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(246, 241, 231));
-    ctx.set_visuals(visuals);
+fn print_usage() {
+    eprintln!("pptx-viewer — ультралёгкий автономный просмотрщик и мини-редактор .pptx (Pure Rust, 0 зависимостей)");
+    eprintln!("Использование:");
+    eprintln!("  pptx-viewer <file.pptx>");
+    eprintln!("  pptx-viewer <file.pptx> --dump-ppm <slide_1based> <out.ppm>");
 }
 
-fn pick_pptx_file() -> Option<PathBuf> {
-    let out = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Открыть презентацию PowerPoint",
-            "--file-filter=Презентации (*.pptx) | *.pptx",
-            "--file-filter=Все файлы | *",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path_str.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path_str))
-    }
+fn toggle_fullscreen(
+    conn: &RustConnection,
+    win: Window,
+    root: Window,
+    wm_state: Atom,
+    wm_fullscreen: Atom,
+    enable: bool,
+) {
+    let ev = ClientMessageEvent::new(
+        32,
+        win,
+        wm_state,
+        [if enable { 1 } else { 0 }, wm_fullscreen, 0, 1, 0],
+    );
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    );
+    let _ = conn.flush();
 }
 
-struct PptxViewerApp {
-    deck_path: Option<PathBuf>,
-    meta: DeckMeta,
-    textures: Vec<egui::TextureHandle>,
-    _tmp_guard: Option<tempfile::TempDir>,
-    current: usize,
-    prev_slide: Option<usize>,
-    transition_start: Option<Instant>,
+struct HitBox {
+    id: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    is_text: bool,
+    plain_text: Option<String>,
+}
 
-    loading_rx: Option<Receiver<Result<LoadedDeck, String>>>,
-    loading_name: Option<String>,
-    error_msg: Option<String>,
-
-    show_sidebar: bool,
+fn render_to_pixmap(
+    conn: &RustConnection,
+    pixmap: Pixmap,
+    gc: Gcontext,
+    depth: u8,
+    deck: &DeckIndex,
+    font_paths: &FontPaths,
+    edits: Option<&SlideEdits>,
+    slide_idx: usize,
+    win_w: u16,
+    win_h: u16,
+    show_hud: bool,
     show_notes: bool,
-    grid_mode: bool,
-    fullscreen: bool,
-    zoom: f32,
-}
-
-impl PptxViewerApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        install_cyrillic_font(&cc.egui_ctx);
-        configure_visuals(&cc.egui_ctx);
-
-        let mut app = Self {
-            deck_path: None,
-            meta: DeckMeta::default(),
-            textures: Vec::new(),
-            _tmp_guard: None,
-            current: 0,
-            prev_slide: None,
-            transition_start: None,
-            loading_rx: None,
-            loading_name: None,
-            error_msg: None,
-            show_sidebar: true,
-            show_notes: false,
-            grid_mode: false,
-            fullscreen: false,
-            zoom: 1.0,
-        };
-
-        if let Some(p) = initial_path {
-            app.start_loading(p, &cc.egui_ctx);
-        }
-        app
+    show_help: bool,
+    edit_mode: bool,
+    editing_text: bool,
+    selected_id: Option<&str>,
+    status_msg: Option<&str>,
+) -> Vec<HitBox> {
+    let Ok(mut scene) = deck.load_slide(slide_idx, show_notes) else {
+        return Vec::new();
+    };
+    if let Some(ed) = edits {
+        scene.apply_edits(ed);
     }
 
-    fn start_loading(&mut self, path: PathBuf, ctx: &egui::Context) {
-        self.error_msg = None;
-        self.loading_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string());
-        let (tx, rx) = mpsc::channel();
-        self.loading_rx = Some(rx);
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
-            let res = load_pptx(&path);
-            let _ = tx.send(res);
-            ctx_clone.request_repaint();
-        });
-    }
-
-    fn poll_loading(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.loading_rx else { return };
-        if let Ok(result) = rx.try_recv() {
-            self.loading_rx = None;
-            self.loading_name = None;
-            match result {
-                Ok(deck) => {
-                    self.textures = deck
-                        .images
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, img)| {
-                            ctx.load_texture(
-                                format!("slide_{i}"),
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            )
-                        })
-                        .collect();
-                    self.deck_path = Some(deck.path);
-                    self.meta = deck.meta;
-                    self._tmp_guard = Some(deck._tmp_dir);
-                    self.current = 0;
-                    self.prev_slide = None;
-                    self.transition_start = None;
-                    self.zoom = 1.0;
-                    self.grid_mode = false;
+    // Only collect tiny hitboxes while in Edit Mode; in View Mode return empty Vec (0 bytes!)
+    let hitboxes = if edit_mode {
+        scene
+            .elements
+            .iter()
+            .filter(|e| !e.id().is_empty())
+            .map(|e| {
+                let (x, y, w, h) = e.rect();
+                let pt = e.plain_text();
+                HitBox {
+                    id: e.id().to_string(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    is_text: pt.is_some(),
+                    plain_text: pt,
                 }
-                Err(err) => {
-                    self.error_msg = Some(err);
-                }
-            }
-        }
-    }
-
-    fn go_to(&mut self, target: usize) {
-        if self.textures.is_empty() {
-            return;
-        }
-        let clamped = target.min(self.textures.len() - 1);
-        if clamped != self.current {
-            self.prev_slide = Some(self.current);
-            self.current = clamped;
-            self.transition_start = Some(Instant::now());
-        }
-    }
-
-    fn next_slide(&mut self) {
-        if !self.textures.is_empty() && self.current + 1 < self.textures.len() {
-            self.go_to(self.current + 1);
-        }
-    }
-
-    fn prev_slide(&mut self) {
-        if self.current > 0 {
-            self.go_to(self.current - 1);
-        }
-    }
-
-    fn set_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
-        self.fullscreen = enabled;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
-    }
-
-    fn handle_input(&mut self, ctx: &egui::Context) {
-        // Drag-and-drop .pptx files onto window
-        let dropped: Option<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .find_map(|f| f.path.clone())
-        });
-        if let Some(path) = dropped {
-            self.start_loading(path, ctx);
-        }
-
-        // Keyboard shortcuts
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::ArrowRight)
-                || i.key_pressed(egui::Key::Space)
-                || i.key_pressed(egui::Key::PageDown)
-                || i.key_pressed(egui::Key::ArrowDown)
-            {
-                if !self.grid_mode {
-                    self.next_slide();
-                }
-            }
-            if i.key_pressed(egui::Key::ArrowLeft)
-                || i.key_pressed(egui::Key::PageUp)
-                || i.key_pressed(egui::Key::ArrowUp)
-            {
-                if !self.grid_mode {
-                    self.prev_slide();
-                }
-            }
-            if i.key_pressed(egui::Key::Home) {
-                self.go_to(0);
-            }
-            if i.key_pressed(egui::Key::End) && !self.textures.is_empty() {
-                self.go_to(self.textures.len() - 1);
-            }
-            if i.key_pressed(egui::Key::S) && !i.modifiers.ctrl {
-                self.show_sidebar = !self.show_sidebar;
-            }
-            if i.key_pressed(egui::Key::N) && !i.modifiers.ctrl {
-                self.show_notes = !self.show_notes;
-            }
-            if i.key_pressed(egui::Key::G) && !i.modifiers.ctrl {
-                self.grid_mode = !self.grid_mode;
-            }
-            if i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11) {
-                let next = !self.fullscreen;
-                self.set_fullscreen(ctx, next);
-            }
-            if i.key_pressed(egui::Key::Escape) {
-                if self.fullscreen {
-                    self.set_fullscreen(ctx, false);
-                } else if self.grid_mode {
-                    self.grid_mode = false;
-                }
-            }
-            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
-                self.zoom = (self.zoom + 0.15).min(3.0);
-            }
-            if i.key_pressed(egui::Key::Minus) {
-                self.zoom = (self.zoom - 0.15).max(0.4);
-            }
-            if i.key_pressed(egui::Key::Num0) {
-                self.zoom = 1.0;
-            }
-        });
-    }
-
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar")
-            .frame(
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(24, 26, 31))
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 45, 52))),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("📂 Открыть...").clicked() {
-                        if let Some(p) = pick_pptx_file() {
-                            self.start_loading(p, ctx);
-                        }
-                    }
-
-                    ui.separator();
-
-                    let title = if !self.meta.title.is_empty() {
-                        self.meta.title.clone()
-                    } else if let Some(p) = &self.deck_path {
-                        p.file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Презентация")
-                            .to_string()
-                    } else {
-                        "PPTX Viewer (Rust)".to_string()
-                    };
-                    ui.strong(title);
-
-                    if !self.textures.is_empty() {
-                        ui.separator();
-
-                        if ui.button("◀").clicked() {
-                            self.prev_slide();
-                        }
-                        ui.label(format!("{:02} / {:02}", self.current + 1, self.textures.len()));
-                        if ui.button("▶").clicked() {
-                            self.next_slide();
-                        }
-
-                        if let Some(sm) = self.meta.slides.get(self.current) {
-                            if let Some(tr) = &sm.transition {
-                                ui.separator();
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(218, 130, 102),
-                                    format!("✨ {tr}"),
-                                );
-                            }
-                            if sm.animation_count > 0 {
-                                ui.weak(format!("· {} аним.", sm.animation_count));
-                            }
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let fs_label = if self.fullscreen { "✕ Окно (F)" } else { "⛶ Показ (F)" };
-                        if ui.button(fs_label).clicked() {
-                            let next = !self.fullscreen;
-                            self.set_fullscreen(ctx, next);
-                        }
-
-                        if !self.textures.is_empty() {
-                            if ui.selectable_label(self.grid_mode, "⊞ Сетка (G)").clicked() {
-                                self.grid_mode = !self.grid_mode;
-                            }
-                            if ui.selectable_label(self.show_notes, "📝 Заметки (N)").clicked() {
-                                self.show_notes = !self.show_notes;
-                            }
-                            if ui.selectable_label(self.show_sidebar, "◧ Слайды (S)").clicked() {
-                                self.show_sidebar = !self.show_sidebar;
-                            }
-
-                            ui.separator();
-                            if ui.button("+").clicked() {
-                                self.zoom = (self.zoom + 0.15).min(3.0);
-                            }
-                            if ui
-                                .button(format!("{}%", (self.zoom * 100.0).round() as i32))
-                                .clicked()
-                            {
-                                self.zoom = 1.0;
-                            }
-                            if ui.button("−").clicked() {
-                                self.zoom = (self.zoom - 0.15).max(0.4);
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_sidebar(&mut self, ctx: &egui::Context) {
-        let mut clicked_idx = None;
-        egui::SidePanel::left("thumbnails")
-            .resizable(true)
-            .default_width(210.0)
-            .width_range(150.0..=320.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(20, 22, 26))
-                    .inner_margin(egui::Margin::same(10.0))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 41, 48))),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let avail_w = ui.available_width() - 6.0;
-                    for (idx, tex) in self.textures.iter().enumerate() {
-                        let is_sel = idx == self.current;
-                        let aspect = tex.size()[0] as f32 / tex.size()[1].max(1) as f32;
-                        let thumb_h = avail_w / aspect;
-
-                        let frame = egui::Frame::none()
-                            .fill(if is_sel {
-                                egui::Color32::from_rgb(44, 34, 32)
-                            } else {
-                                egui::Color32::from_rgb(28, 30, 36)
-                            })
-                            .rounding(6.0)
-                            .inner_margin(4.0)
-                            .stroke(if is_sel {
-                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(196, 94, 68))
-                            } else {
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 49, 58))
-                            });
-
-                        let resp = frame
-                            .show(ui, |ui| {
-                                let img = egui::Image::new((tex.id(), egui::vec2(avail_w - 8.0, thumb_h)))
-                                    .rounding(3.0);
-                                let r = ui.add(img.sense(egui::Sense::click()));
-                                ui.horizontal(|ui| {
-                                    ui.strong(format!("{:02}", idx + 1));
-                                    if let Some(sm) = self.meta.slides.get(idx) {
-                                        if !sm.title.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&sm.title)
-                                                        .small()
-                                                        .color(egui::Color32::from_gray(190)),
-                                                )
-                                                .truncate(),
-                                            );
-                                        }
-                                    }
-                                });
-                                r
-                            })
-                            .inner;
-
-                        if resp.clicked() {
-                            clicked_idx = Some(idx);
-                        }
-                        ui.add_space(8.0);
-                    }
-                });
-            });
-        if let Some(idx) = clicked_idx {
-            self.go_to(idx);
-            self.grid_mode = false;
-        }
-    }
-
-    fn render_notes(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("speaker_notes")
-            .resizable(true)
-            .default_height(155.0)
-            .height_range(80.0..=380.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(22, 24, 29))
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 45, 52))),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(format!("📝 Заметки докладчика — слайд {:02}", self.current + 1));
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let notes = self
-                        .meta
-                        .slides
-                        .get(self.current)
-                        .map(|s| s.notes.as_str())
-                        .unwrap_or("");
-                    if notes.is_empty() {
-                        ui.weak("Для этого слайда заметок нет.");
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(notes)
-                                    .size(14.0)
-                                    .color(egui::Color32::from_gray(225)),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
-            });
-    }
-
-    fn render_grid(&mut self, ui: &mut egui::Ui) {
-        let mut clicked_idx = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let avail_w = ui.available_width();
-            let cols = ((avail_w / 320.0).floor() as usize).clamp(2, 4);
-            let spacing = 16.0;
-            let card_w = (avail_w - spacing * (cols as f32 + 1.0)) / cols as f32;
-
-            egui::Grid::new("slide_grid")
-                .spacing([spacing, spacing])
-                .show(ui, |ui| {
-                    for (idx, tex) in self.textures.iter().enumerate() {
-                        let is_sel = idx == self.current;
-                        let aspect = tex.size()[0] as f32 / tex.size()[1].max(1) as f32;
-                        let card_h = (card_w - 12.0) / aspect;
-
-                        let frame = egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(26, 28, 34))
-                            .rounding(8.0)
-                            .inner_margin(6.0)
-                            .stroke(if is_sel {
-                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(196, 94, 68))
-                            } else {
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 52, 60))
-                            });
-
-                        let clicked = frame
-                            .show(ui, |ui| {
-                                ui.set_width(card_w - 12.0);
-                                let r = ui.add(
-                                    egui::Image::new((tex.id(), egui::vec2(card_w - 12.0, card_h)))
-                                        .rounding(4.0)
-                                        .sense(egui::Sense::click()),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.strong(format!("{:02}", idx + 1));
-                                    if let Some(sm) = self.meta.slides.get(idx) {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&sm.title)
-                                                    .small()
-                                                    .color(egui::Color32::from_gray(200)),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                });
-                                r.clicked()
-                            })
-                            .inner;
-
-                        if clicked {
-                            clicked_idx = Some(idx);
-                        }
-
-                        if (idx + 1) % cols == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-        });
-        if let Some(idx) = clicked_idx {
-            self.go_to(idx);
-            self.grid_mode = false;
-        }
-    }
-
-    fn render_slide_canvas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let Some((curr_id, tex_size)) = self
-            .textures
-            .get(self.current)
-            .map(|t| (t.id(), t.size_vec2()))
-        else {
-            return;
-        };
-        let prev_id = self
-            .prev_slide
-            .and_then(|idx| self.textures.get(idx).map(|t| t.id()));
-
-        let avail = ui.available_size();
-        let pad = if self.fullscreen { 0.0 } else { 24.0 };
-        let max_w = (avail.x - pad * 2.0).max(64.0);
-        let max_h = (avail.y - pad * 2.0).max(64.0);
-
-        let scale = (max_w / tex_size.x).min(max_h / tex_size.y) * self.zoom;
-        let draw_size = tex_size * scale;
-
-        // Calculate smooth fade-in alpha if transitioning
-        let mut alpha = 1.0_f32;
-        if let Some(start) = self.transition_start {
-            let t = (start.elapsed().as_secs_f32() / TRANSITION_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-            alpha = 1.0 - (1.0 - t).powi(3);
-            if t < 1.0 {
-                ctx.request_repaint();
-            } else {
-                self.transition_start = None;
-                self.prev_slide = None;
-            }
-        }
-
-        let mut nav_dir: i32 = 0;
-        let fullscreen = self.fullscreen;
-        let scroll = egui::ScrollArea::both().auto_shrink([false, false]);
-        scroll.show(ui, |ui| {
-            let content_size = egui::vec2(avail.x.max(draw_size.x + pad * 2.0), avail.y.max(draw_size.y + pad * 2.0));
-            let (rect, response) = ui.allocate_exact_size(content_size, egui::Sense::click());
-            let slide_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-
-            if !fullscreen {
-                let shadow_rect = slide_rect.expand(4.0).translate(egui::vec2(0.0, 4.0));
-                ui.painter().rect_filled(
-                    shadow_rect,
-                    6.0,
-                    egui::Color32::from_black_alpha(110),
-                );
-            }
-
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-
-            if alpha < 1.0 {
-                if let Some(pid) = prev_id {
-                    ui.painter().image(pid, slide_rect, uv, egui::Color32::WHITE);
-                }
-            }
-
-            let tint = egui::Color32::from_white_alpha((alpha * 255.0).round() as u8);
-            ui.painter().image(curr_id, slide_rect, uv, tint);
-
-            if response.clicked() && fullscreen {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    if pos.x < rect.left() + rect.width() * 0.3 {
-                        nav_dir = -1;
-                    } else {
-                        nav_dir = 1;
-                    }
-                }
-            }
-        });
-
-        if nav_dir < 0 {
-            self.prev_slide();
-        } else if nav_dir > 0 {
-            self.next_slide();
-        }
-    }
-}
-
-impl eframe::App for PptxViewerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_loading(ctx);
-        self.handle_input(ctx);
-
-        if !self.fullscreen {
-            self.render_top_bar(ctx);
-            if self.show_sidebar && !self.textures.is_empty() && !self.grid_mode {
-                self.render_sidebar(ctx);
-            }
-            if self.show_notes && !self.textures.is_empty() {
-                self.render_notes(ctx);
-            }
-        }
-
-        let bg = if self.fullscreen {
-            egui::Color32::BLACK
-        } else {
-            egui::Color32::from_rgb(14, 15, 18)
-        };
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(bg))
-            .show(ctx, |ui| {
-                if let Some(name) = &self.loading_name {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(ui.available_height() * 0.38);
-                            ui.spinner();
-                            ui.add_space(12.0);
-                            ui.heading(format!("Рендер презентации «{name}»..."));
-                            ui.weak("LibreOffice + pdftoppm → GPU-текстуры");
-                        });
-                    });
-                    return;
-                }
-
-                if let Some(err) = self.error_msg.clone() {
-                    let mut chosen = None;
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(ui.available_height() * 0.35);
-                            ui.colored_label(egui::Color32::from_rgb(235, 100, 90), "Ошибка открытия");
-                            ui.add_space(8.0);
-                            ui.label(&err);
-                            ui.add_space(12.0);
-                            if ui.button("📂 Выбрать другой файл").clicked() {
-                                chosen = pick_pptx_file();
-                            }
-                        });
-                    });
-                    if let Some(p) = chosen {
-                        self.start_loading(p, ctx);
-                    }
-                    return;
-                }
-
-                if self.textures.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(ui.available_height() * 0.34);
-                            ui.heading("PPTX Viewer на Rust");
-                            ui.add_space(8.0);
-                            ui.weak("Перетащи файл .pptx в это окно или нажми кнопку ниже");
-                            ui.add_space(16.0);
-                            if ui.button("📂 Открыть презентацию (.pptx)").clicked() {
-                                if let Some(p) = pick_pptx_file() {
-                                    self.start_loading(p, ctx);
-                                }
-                            }
-                            ui.add_space(20.0);
-                            ui.weak("Клавиши: ←/→ (слайды) · F (показ) · N (заметки) · G (сетка) · S (панель)");
-                        });
-                    });
-                    return;
-                }
-
-                if self.grid_mode && !self.fullscreen {
-                    self.render_grid(ui);
-                } else {
-                    self.render_slide_canvas(ctx, ui);
-                }
-            });
-    }
-}
-
-fn main() -> eframe::Result<()> {
-    let initial = std::env::args().nth(1).map(PathBuf::from);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 420.0])
-            .with_title("PPTX Viewer — Rust"),
-        ..Default::default()
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
 
-    eframe::run_native(
-        "PPTX Viewer — Rust",
-        options,
-        Box::new(move |cc| Ok(Box::new(PptxViewerApp::new(cc, initial)))),
+    // Append visual caret '|' to selected text box while typing inline
+    if edit_mode && editing_text {
+        if let Some(sel) = selected_id {
+            if let Some(el) = scene.elements.iter_mut().find(|e| e.id() == sel) {
+                if let Some(mut txt) = el.plain_text() {
+                    txt.push('|');
+                    el.set_plain_text(&txt);
+                }
+            }
+        }
+    }
+
+    let overlay = OverlayOpts {
+        slide_idx,
+        total_slides: deck.slide_paths.len(),
+        show_hud,
+        show_notes,
+        show_help,
+        edit_mode,
+        editing_text,
+        selected_id,
+        status_msg,
+        transition_label: scene.transition_label.as_deref(),
+        notes: &scene.notes,
+    };
+    render_slide_banded(
+        deck,
+        &scene,
+        font_paths,
+        win_w as usize,
+        win_h as usize,
+        &overlay,
+        |y0, bh, bgrx| {
+            let _ = conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                pixmap,
+                gc,
+                win_w,
+                bh,
+                0,
+                y0 as i16,
+                0,
+                depth,
+                bgrx,
+            );
+        },
+    );
+    hitboxes
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
+        print_usage();
+        process::exit(if args.len() < 2 { 1 } else { 0 });
+    }
+
+    let path = PathBuf::from(&args[1]);
+    let mut deck = match DeckIndex::open(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Ошибка: {e}");
+            process::exit(1);
+        }
+    };
+    let font_paths = FontPaths::discover();
+
+    if args.len() >= 5 && args[2] == "--dump-ppm" {
+        let slide_num: usize = args[3].parse::<usize>().unwrap_or(1).saturating_sub(1);
+        let out_path = PathBuf::from(&args[4]);
+        if let Err(e) = dump_slide_ppm(&deck, slide_num, &font_paths, 1280, 720, &out_path) {
+            eprintln!("Ошибка рендера: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Не удалось подключиться к X11 ($DISPLAY): {e}");
+            process::exit(1);
+        }
+    };
+
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let depth = screen.root_depth;
+
+    let mut win_w: u16 = 1280.min(screen.width_in_pixels.saturating_sub(64).max(640));
+    let mut win_h: u16 = ((win_w as f32) * deck.slide_h_emu / deck.slide_w_emu)
+        .round()
+        .clamp(360.0, screen.height_in_pixels.saturating_sub(80).max(360) as f32) as u16;
+
+    let win = conn.generate_id().unwrap();
+    let gc = conn.generate_id().unwrap();
+
+    conn.create_window(
+        depth,
+        win,
+        root,
+        0,
+        0,
+        win_w,
+        win_h,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(screen.black_pixel)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::BUTTON1_MOTION
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
     )
+    .unwrap();
+
+    conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
+        .unwrap();
+
+    let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS").unwrap().reply().unwrap().atom;
+    let wm_delete = conn.intern_atom(false, b"WM_DELETE_WINDOW").unwrap().reply().unwrap().atom;
+    let wm_state = conn.intern_atom(false, b"_NET_WM_STATE").unwrap().reply().unwrap().atom;
+    let wm_fullscreen = conn
+        .intern_atom(false, b"_NET_WM_STATE_FULLSCREEN")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME").unwrap().reply().unwrap().atom;
+    let utf8_string = conn.intern_atom(false, b"UTF8_STRING").unwrap().reply().unwrap().atom;
+
+    let title = if !deck.title.is_empty() {
+        format!("{} — pptx-viewer", deck.title)
+    } else {
+        format!(
+            "{} — pptx-viewer",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("PPTX")
+        )
+    };
+    let _ = conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+    let _ = conn.change_property8(PropMode::REPLACE, win, net_wm_name, utf8_string, title.as_bytes());
+    let _ = conn.change_property32(PropMode::REPLACE, win, wm_protocols, AtomEnum::ATOM, &[wm_delete]);
+
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let kmap = conn
+        .get_keyboard_mapping(min_kc, max_kc - min_kc + 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let syms_per_kc = kmap.keysyms_per_keycode as usize;
+    let keysym_for = |keycode: u8, state: KeyButMask| -> u32 {
+        if keycode < min_kc || syms_per_kc == 0 {
+            return 0;
+        }
+        let base = (keycode - min_kc) as usize * syms_per_kc;
+        let shift = state.contains(KeyButMask::SHIFT) ^ state.contains(KeyButMask::LOCK);
+        // X11 group 2 (Russian layout when active via ISO_Next_Group) uses bits 13..14 in state
+        let group = ((u16::from(state) >> 13) & 0x3) as usize;
+        let col = group * 2 + usize::from(shift);
+        let sym = kmap.keysyms.get(base + col).copied().unwrap_or(0);
+        if sym != 0 {
+            return sym;
+        }
+        let fallback_col = usize::from(shift);
+        let sym2 = kmap.keysyms.get(base + fallback_col).copied().unwrap_or(0);
+        if sym2 != 0 {
+            sym2
+        } else {
+            kmap.keysyms.get(base).copied().unwrap_or(0)
+        }
+    };
+
+    let mut pixmap = conn.generate_id().unwrap();
+    conn.create_pixmap(depth, pixmap, win, win_w, win_h).unwrap();
+
+    let mut slide_idx: usize = 0;
+    let mut fullscreen = false;
+    let mut show_hud = true;
+    let mut show_notes = false;
+    let mut show_help = false;
+
+    // Minimal Edit Mode state (no font/style bloat — strictly move, delete, plain text, save!)
+    let mut edit_mode = false;
+    let mut editing_text = false;
+    let mut selected_id: Option<String> = None;
+    let mut drag_state: Option<(String, f32, f32, f32, f32)> = None; // (id, start_mx, start_my, orig_x, orig_y)
+    let mut all_edits: HashMap<usize, SlideEdits> = HashMap::new();
+    let mut status_msg: Option<String> = None;
+
+    let mut hitboxes = render_to_pixmap(
+        &conn,
+        pixmap,
+        gc,
+        depth,
+        &deck,
+        &font_paths,
+        all_edits.get(&slide_idx),
+        slide_idx,
+        win_w,
+        win_h,
+        show_hud,
+        show_notes,
+        show_help,
+        edit_mode,
+        editing_text,
+        selected_id.as_deref(),
+        status_msg.as_deref(),
+    );
+    conn.map_window(win).unwrap();
+    conn.copy_area(pixmap, win, gc, 0, 0, 0, 0, win_w, win_h).unwrap();
+    conn.flush().unwrap();
+
+    loop {
+        let Ok(ev) = conn.wait_for_event() else {
+            break;
+        };
+        let mut need_rerender = false;
+        let mut need_resize = false;
+
+        match ev {
+            Event::Expose(e) => {
+                let _ = conn.copy_area(pixmap, win, gc, e.x as i16, e.y as i16, e.x as i16, e.y as i16, e.width, e.height);
+                let _ = conn.flush();
+            }
+            Event::ConfigureNotify(e) => {
+                if e.width != win_w || e.height != win_h {
+                    win_w = e.width.max(64);
+                    win_h = e.height.max(64);
+                    need_resize = true;
+                    need_rerender = true;
+                }
+            }
+            Event::ClientMessage(e) => {
+                if e.data.as_data32()[0] == wm_delete {
+                    break;
+                }
+            }
+            Event::ButtonPress(e) => {
+                status_msg = None;
+                if edit_mode && e.detail == 1 {
+                    let (ox, oy, emu_to_px) = slide_viewport(&deck, win_w as usize, win_h as usize);
+                    let sx = (e.event_x as f32 - ox) / emu_to_px;
+                    let sy = (e.event_y as f32 - oy) / emu_to_px;
+                    // Hit-test topmost element first
+                    if let Some(hb) = hitboxes
+                        .iter()
+                        .rev()
+                        .find(|h| sx >= h.x && sx <= h.x + h.w && sy >= h.y && sy <= h.y + h.h)
+                    {
+                        selected_id = Some(hb.id.clone());
+                        editing_text = false;
+                        drag_state = Some((hb.id.clone(), e.event_x as f32, e.event_y as f32, hb.x, hb.y));
+                    } else {
+                        selected_id = None;
+                        editing_text = false;
+                        drag_state = None;
+                    }
+                    need_rerender = true;
+                } else {
+                    match e.detail {
+                        1 | 5 => {
+                            if e.detail == 1 && (e.event_x as u16) < win_w / 4 {
+                                if slide_idx > 0 {
+                                    slide_idx -= 1;
+                                    selected_id = None;
+                                    editing_text = false;
+                                    need_rerender = true;
+                                }
+                            } else if slide_idx + 1 < deck.slide_paths.len() {
+                                slide_idx += 1;
+                                selected_id = None;
+                                editing_text = false;
+                                need_rerender = true;
+                            }
+                        }
+                        4 => {
+                            if slide_idx > 0 {
+                                slide_idx -= 1;
+                                selected_id = None;
+                                editing_text = false;
+                                need_rerender = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                if edit_mode {
+                    if let Some((ref id, start_mx, start_my, orig_x, orig_y)) = drag_state {
+                        let (_, _, emu_to_px) = slide_viewport(&deck, win_w as usize, win_h as usize);
+                        let dx = (e.event_x as f32 - start_mx) / emu_to_px;
+                        let dy = (e.event_y as f32 - start_my) / emu_to_px;
+                        all_edits
+                            .entry(slide_idx)
+                            .or_default()
+                            .moved
+                            .insert(id.clone(), (orig_x + dx, orig_y + dy));
+                        need_rerender = true;
+                    }
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if e.detail == 1 {
+                    drag_state = None;
+                }
+            }
+            Event::KeyPress(e) => {
+                status_msg = None;
+                let ctrl = e.state.contains(KeyButMask::CONTROL);
+                let sym = keysym_for(e.detail, e.state);
+
+                // Inline plain-text editing mode
+                if edit_mode && editing_text {
+                    if sym == XK_ESCAPE {
+                        editing_text = false;
+                        need_rerender = true;
+                    } else if let Some(ref sel) = selected_id {
+                        let entry = all_edits.entry(slide_idx).or_default();
+                        let cur = entry
+                            .text_overrides
+                            .entry(sel.clone())
+                            .or_insert_with(|| {
+                                hitboxes
+                                    .iter()
+                                    .find(|h| h.id == *sel)
+                                    .and_then(|h| h.plain_text.clone())
+                                    .unwrap_or_default()
+                            });
+                        match sym {
+                            XK_BACKSPACE => {
+                                cur.pop();
+                                need_rerender = true;
+                            }
+                            XK_RETURN => {
+                                cur.push('\n');
+                                need_rerender = true;
+                            }
+                            _ => {
+                                if let Some(ch) = keysym_to_char(sym) {
+                                    cur.push(ch);
+                                    need_rerender = true;
+                                }
+                            }
+                        }
+                    }
+                } else if ctrl && (sym == 0x0073 || sym == 0x0053 || sym == 0x06d9 || sym == 0x06f9) {
+                    // Ctrl+S (Latin or Russian layout 'ы') -> Save to .pptx!
+                    match deck.save_edits(&all_edits) {
+                        Ok(()) => {
+                            all_edits.clear();
+                            status_msg = Some("Сохранено в .pptx".to_string());
+                        }
+                        Err(err) => {
+                            status_msg = Some(format!("Ошибка: {err}"));
+                        }
+                    }
+                    need_rerender = true;
+                } else {
+                    match sym {
+                        0x0065 | 0x0045 | 0x06d5 | 0x06f5 => {
+                            // 'e' / 'E' (or Russian 'у') — toggle Edit Mode
+                            edit_mode = !edit_mode;
+                            editing_text = false;
+                            drag_state = None;
+                            if !edit_mode {
+                                selected_id = None;
+                            }
+                            need_rerender = true;
+                        }
+                        0x0077 | 0x0057 if edit_mode => {
+                            // 'w' / 'W' shortcut to save in Edit Mode
+                            match deck.save_edits(&all_edits) {
+                                Ok(()) => {
+                                    all_edits.clear();
+                                    status_msg = Some("Сохранено в .pptx".to_string());
+                                }
+                                Err(err) => {
+                                    status_msg = Some(format!("Ошибка: {err}"));
+                                }
+                            }
+                            need_rerender = true;
+                        }
+                        XK_DELETE | XK_BACKSPACE if edit_mode && selected_id.is_some() => {
+                            if let Some(sel) = selected_id.take() {
+                                all_edits.entry(slide_idx).or_default().deleted.insert(sel);
+                                drag_state = None;
+                                need_rerender = true;
+                            }
+                        }
+                        XK_RETURN if edit_mode && selected_id.is_some() => {
+                            if let Some(ref sel) = selected_id {
+                                if hitboxes.iter().any(|h| h.id == *sel && h.is_text) {
+                                    editing_text = true;
+                                    need_rerender = true;
+                                }
+                            }
+                        }
+                        XK_RIGHT | XK_DOWN | XK_PAGE_DOWN | XK_SPACE | XK_RETURN => {
+                            if slide_idx + 1 < deck.slide_paths.len() {
+                                slide_idx += 1;
+                                selected_id = None;
+                                need_rerender = true;
+                            }
+                        }
+                        XK_LEFT | XK_UP | XK_PAGE_UP | XK_BACKSPACE => {
+                            if slide_idx > 0 {
+                                slide_idx -= 1;
+                                selected_id = None;
+                                need_rerender = true;
+                            }
+                        }
+                        XK_HOME => {
+                            if slide_idx != 0 {
+                                slide_idx = 0;
+                                selected_id = None;
+                                need_rerender = true;
+                            }
+                        }
+                        XK_END => {
+                            let last = deck.slide_paths.len().saturating_sub(1);
+                            if slide_idx != last {
+                                slide_idx = last;
+                                selected_id = None;
+                                need_rerender = true;
+                            }
+                        }
+                        0x0031..=0x0039 => {
+                            let target = (sym - 0x0031) as usize;
+                            if target < deck.slide_paths.len() && target != slide_idx {
+                                slide_idx = target;
+                                selected_id = None;
+                                need_rerender = true;
+                            }
+                        }
+                        0x0066 | 0x0046 | XK_F11 => {
+                            fullscreen = !fullscreen;
+                            show_hud = !fullscreen;
+                            toggle_fullscreen(&conn, win, root, wm_state, wm_fullscreen, fullscreen);
+                            need_rerender = true;
+                        }
+                        0x006e | 0x004e => {
+                            show_notes = !show_notes;
+                            need_rerender = true;
+                        }
+                        0x0069 | 0x0049 => {
+                            show_hud = !show_hud;
+                            need_rerender = true;
+                        }
+                        0x0068 | 0x0048 | 0x003f => {
+                            show_help = !show_help;
+                            need_rerender = true;
+                        }
+                        0x0072 | 0x0052 => {
+                            if let Ok(reloaded) = DeckIndex::open(&path) {
+                                deck = reloaded;
+                                all_edits.clear();
+                                selected_id = None;
+                                if slide_idx >= deck.slide_paths.len() {
+                                    slide_idx = deck.slide_paths.len().saturating_sub(1);
+                                }
+                                need_rerender = true;
+                            }
+                        }
+                        XK_ESCAPE => {
+                            if show_help {
+                                show_help = false;
+                                need_rerender = true;
+                            } else if edit_mode {
+                                edit_mode = false;
+                                selected_id = None;
+                                drag_state = None;
+                                need_rerender = true;
+                            } else if fullscreen {
+                                fullscreen = false;
+                                show_hud = true;
+                                toggle_fullscreen(&conn, win, root, wm_state, wm_fullscreen, false);
+                                need_rerender = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        0x0071 | 0x0051 => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if need_resize {
+            let _ = conn.free_pixmap(pixmap);
+            pixmap = conn.generate_id().unwrap();
+            let _ = conn.create_pixmap(depth, pixmap, win, win_w, win_h);
+        }
+        if need_rerender {
+            hitboxes = render_to_pixmap(
+                &conn,
+                pixmap,
+                gc,
+                depth,
+                &deck,
+                &font_paths,
+                all_edits.get(&slide_idx),
+                slide_idx,
+                win_w,
+                win_h,
+                show_hud,
+                show_notes,
+                show_help,
+                edit_mode,
+                editing_text,
+                selected_id.as_deref(),
+                status_msg.as_deref(),
+            );
+            let _ = conn.copy_area(pixmap, win, gc, 0, 0, 0, 0, win_w, win_h);
+            let _ = conn.flush();
+        }
+    }
+
+    let _ = conn.free_pixmap(pixmap);
+    let _ = conn.free_gc(gc);
 }
