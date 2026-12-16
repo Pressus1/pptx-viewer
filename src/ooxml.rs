@@ -1,9 +1,12 @@
+mod layout;
+mod outline;
+pub use outline::Entry;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 pub type Color = [u8; 4]; // R, G, B, A
@@ -284,6 +287,9 @@ fn parse_rels(xml: &str) -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     if let Ok(doc) = roxmltree::Document::parse(xml) {
         for node in doc.descendants().filter(|n| n.tag_name().name() == "Relationship") {
+            if node.attribute("TargetMode") == Some("External") {
+                continue;
+            }
             if let (Some(id), Some(target)) = (node.attribute("Id"), node.attribute("Target")) {
                 let rtype = node.attribute("Type").unwrap_or("").to_string();
                 map.insert(id.to_string(), (target.to_string(), rtype));
@@ -545,6 +551,7 @@ fn parse_text_body(
     tx_body: roxmltree::Node<'_, '_>,
     theme: &HashMap<String, [u8; 3]>,
     default_color: Color,
+    default_size_pt: f32,
 ) -> Option<TextBody> {
     let body_pr = tx_body.children().find(|c| c.tag_name().name() == "bodyPr");
     let wrap = body_pr
@@ -648,7 +655,7 @@ fn parse_text_body(
                         .and_then(|r| r.attribute("sz"))
                         .and_then(|v| v.parse::<f32>().ok())
                         .map(|v| v / 100.0)
-                        .unwrap_or(18.0);
+                        .unwrap_or(default_size_pt);
                     let bold = r_pr.and_then(|r| r.attribute("b")) == Some("1");
                     let italic = r_pr.and_then(|r| r.attribute("i")) == Some("1");
                     let has_hlink = r_pr
@@ -744,6 +751,7 @@ fn parse_sp_tree(
     slide_h: f32,
     rels: &HashMap<String, (String, String)>,
     theme: &HashMap<String, [u8; 3]>,
+    slots: &layout::Slots,
     out: &mut Vec<Element>,
 ) {
     let dk1 = theme.get("dk1").copied().unwrap_or([36, 40, 32]);
@@ -752,19 +760,25 @@ fn parse_sp_tree(
     for child in container.children().filter(|c| c.is_element()) {
         match child.tag_name().name() {
             "sp" | "cxnSp" => {
-                let id = child
+                let mut id = child
                     .descendants()
                     .find(|n| n.tag_name().name() == "cNvPr")
                     .and_then(|n| n.attribute("id"))
                     .unwrap_or("")
                     .to_string();
-                let Some(sp_pr) = child.children().find(|c| c.tag_name().name() == "spPr") else {
-                    continue;
-                };
-                let Some(xfrm) = sp_pr.children().find(|c| c.tag_name().name() == "xfrm") else {
-                    continue;
-                };
-                let Some((rx, ry, rw, rh)) = parse_xfrm(xfrm) else {
+                let sp_pr = child.children().find(|c| c.has_tag_name("spPr")).unwrap_or(child);
+                let mut default_size_pt = 18.;
+                let (rx, ry, rw, rh) = if let Some(rect) = layout::geometry(child) {
+                    rect
+                } else if let Some(slot) = layout::slot(child, slots) {
+                    // No local a:off to patch. Keep inherited boxes read-only
+                    // rather than offering a drag that would be lost on save.
+                    id.clear();
+                    if slot.is_title {
+                        default_size_pt = 32.;
+                    }
+                    slot.rect
+                } else {
                     continue;
                 };
                 let (x, y, w, h) = xf.apply_rect(rx, ry, rw, rh);
@@ -790,7 +804,7 @@ fn parse_sp_tree(
                 let text = child
                     .children()
                     .find(|c| c.tag_name().name() == "txBody")
-                    .and_then(|tb| parse_text_body(tb, theme, default_text_color));
+                    .and_then(|tb| parse_text_body(tb, theme, default_text_color, default_size_pt));
 
                 if fill.is_some() || stroke.is_some() || text.is_some() {
                     out.push(Element::Shape {
@@ -895,12 +909,12 @@ fn parse_sp_tree(
                                 sx: xf.sx * sx,
                                 sy: xf.sy * sy,
                             };
-                            parse_sp_tree(child, child_xf, slide_w, slide_h, rels, theme, out);
+                            parse_sp_tree(child, child_xf, slide_w, slide_h, rels, theme, slots, out);
                             continue;
                         }
                     }
                 }
-                parse_sp_tree(child, xf, slide_w, slide_h, rels, theme, out);
+                parse_sp_tree(child, xf, slide_w, slide_h, rels, theme, slots, out);
             }
             "graphicFrame" => {
                 // Basic table rendering support
@@ -939,7 +953,7 @@ fn parse_sp_tree(
                         let text = tc
                             .children()
                             .find(|c| c.tag_name().name() == "txBody")
-                            .and_then(|tb| parse_text_body(tb, theme, default_text_color));
+                            .and_then(|tb| parse_text_body(tb, theme, default_text_color, 18.));
                         out.push(Element::Shape {
                             id: String::new(),
                             x: cur_x,
@@ -1093,6 +1107,7 @@ impl DeckIndex {
 
         let mut elements = Vec::new();
         if let Some(sp_tree) = doc.descendants().find(|n| n.tag_name().name() == "spTree") {
+            let slots = layout::read(&mut archive, &doc, slide_path, &rels).unwrap_or_default();
             parse_sp_tree(
                 sp_tree,
                 Transform::identity(),
@@ -1100,6 +1115,7 @@ impl DeckIndex {
                 self.slide_h_emu,
                 &rels,
                 &self.theme_colors,
+                &slots,
                 &mut elements,
             );
         }
@@ -1110,20 +1126,7 @@ impl DeckIndex {
                 let notes_path = resolve_target("ppt/slides", target);
                 if let Some(notes_xml) = read_zip_text(&mut archive, &notes_path) {
                     if let Ok(ndoc) = roxmltree::Document::parse(&notes_xml) {
-                        let mut lines = Vec::new();
-                        for p in ndoc.descendants().filter(|n| n.tag_name().name() == "p") {
-                            let mut line = String::new();
-                            for t in p.descendants().filter(|n| n.tag_name().name() == "t") {
-                                if let Some(s) = t.text() {
-                                    line.push_str(s);
-                                }
-                            }
-                            let tr = line.trim();
-                            if !tr.is_empty() && tr != &(idx + 1).to_string() {
-                                lines.push(tr.to_string());
-                            }
-                        }
-                        notes = lines.join("\n");
+                        notes = outline::notes_text(&ndoc);
                     }
                 }
             }
@@ -1142,45 +1145,54 @@ impl DeckIndex {
         let mut by_path: HashMap<&str, &SlideEdits> = HashMap::new();
         for (&idx, edits) in all_edits {
             if !edits.is_empty() {
-                if let Some(p) = self.slide_paths.get(idx) {
-                    by_path.insert(p.as_str(), edits);
-                }
+                let path = self.slide_paths.get(idx).ok_or("Слайд не найден")?;
+                by_path.insert(path.as_str(), edits);
             }
         }
         if by_path.is_empty() {
             return Ok(());
         }
 
-        let tmp_path = self.path.with_extension("pptx.tmp");
+        let input = File::open(&self.path).map_err(|e| e.to_string())?;
+        let permissions = input.metadata().map_err(|e| e.to_string())?.permissions();
+        let mut archive = ZipArchive::new(input).map_err(|e| e.to_string())?;
+        let tmp_path = self.path.with_extension(format!("pptx.{}.tmp", std::process::id()));
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let in_file = File::open(&self.path).map_err(|e| format!("Open failed: {e}"))?;
-            let mut zin = ZipArchive::new(in_file).map_err(|e| format!("Zip read failed: {e}"))?;
-            let out_file = File::create(&tmp_path).map_err(|e| format!("Temp create failed: {e}"))?;
-            let mut zout = ZipWriter::new(out_file);
-
-            for i in 0..zin.len() {
-                let mut entry = zin.by_index(i).map_err(|e| e.to_string())?;
-                let name = entry.name().to_string();
-                let method = entry.compression();
-                let mut data = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
-
-                let opts = SimpleFileOptions::default().compression_method(method);
-                zout.start_file(&name, opts).map_err(|e| e.to_string())?;
-
-                if let Some(edits) = by_path.get(name.as_str()) {
-                    if let Ok(xml) = std::str::from_utf8(&data) {
-                        let patched = patch_slide_xml(xml, edits);
-                        zout.write_all(patched.as_bytes()).map_err(|e| e.to_string())?;
-                        continue;
-                    }
-                }
-                zout.write_all(&data).map_err(|e| e.to_string())?;
-            }
-            zout.finish().map_err(|e| e.to_string())?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| format!("Save rename failed: {e}"))?;
-        Ok(())
+        let temp = options.open(&tmp_path).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            let mut out = ZipWriter::new(temp);
+            out.set_raw_comment(archive.comment().into());
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let Some(edits) = by_path.remove(entry.name()) else {
+                    // Copy photos and other untouched parts in compressed form.
+                    out.raw_copy_file(entry).map_err(|e| e.to_string())?;
+                    continue;
+                };
+                let mut xml = String::new();
+                entry.read_to_string(&mut xml).map_err(|e| e.to_string())?;
+                let patched = patch_slide_xml(&xml, edits)?;
+                out.start_file(entry.name(), entry.options()).map_err(|e| e.to_string())?;
+                out.write_all(patched.as_bytes()).map_err(|e| e.to_string())?;
+            }
+            if !by_path.is_empty() {
+                return Err("В исходном файле отсутствует изменённый слайд".into());
+            }
+            let file = out.finish().map_err(|e| e.to_string())?;
+            file.set_permissions(permissions).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp_path, &self.path).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result
     }
 }
 
@@ -1199,11 +1211,9 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Applies delete, move (a:off), and plain-text edits to slide XML using exact roxmltree byte ranges,
-/// preserving 100% of formatting, namespaces, Morph transitions, and animations.
-fn patch_slide_xml(xml: &str, edits: &SlideEdits) -> String {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return xml.to_string();
-    };
+/// leaving unrelated XML such as transitions and animations intact.
+fn patch_slide_xml(xml: &str, edits: &SlideEdits) -> Result<String, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let mut patches: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
     if let Some(sp_tree) = doc.descendants().find(|n| n.tag_name().name() == "spTree") {
@@ -1272,6 +1282,15 @@ fn patch_slide_xml(xml: &str, edits: &SlideEdits) -> String {
         }
     }
 
+    // Never claim success if an object disappeared or cannot be patched.
+    // Deleting an object supersedes earlier drags and text edits to that object.
+    let expected = edits.deleted.len()
+        + edits.moved.keys().chain(edits.text_overrides.keys())
+            .filter(|id| !edits.deleted.contains(*id)).count();
+    if patches.len() != expected {
+        return Err("Не удалось записать все изменённые объекты. Оригинал не изменён.".into());
+    }
+
     // Apply patches from end to start so earlier byte offsets remain valid!
     patches.sort_by(|a, b| b.0.start.cmp(&a.0.start));
     let mut out = xml.to_string();
@@ -1280,5 +1299,39 @@ fn patch_slide_xml(xml: &str, edits: &SlideEdits) -> String {
             out.replace_range(range, &rep);
         }
     }
-    out
+    roxmltree::Document::parse(&out).map_err(|e| format!("Ошибка проверки XML: {e}"))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    const XML: &str = r#"<slide xmlns:a="urn:a"><spTree><sp><cNvPr id="7"/>
+      <spPr><a:xfrm><a:off x="10" y="15"/></a:xfrm></spPr>
+      <txBody><a:p><a:r><a:t>Текст</a:t></a:r></a:p></txBody>
+    </sp></spTree><transition><morph/></transition></slide>"#;
+
+    #[test]
+    fn move_text_and_delete_preserve_transition() {
+        let mut edits = SlideEdits::default();
+        edits.moved.insert("7".into(), (30., 45.));
+        edits.text_overrides.insert("7".into(), "А & Б < В".into());
+        let changed = patch_slide_xml(XML, &edits).unwrap();
+        assert!(changed.contains("А &amp; Б &lt; В"));
+        assert!(changed.contains(r#"<a:off x="30" y="45"/>"#));
+        assert!(changed.contains("<transition><morph/></transition>"));
+        edits.deleted.insert("7".into());
+        let deleted = patch_slide_xml(XML, &edits).unwrap();
+        assert!(!deleted.contains("<sp>"));
+        assert!(deleted.contains("<transition><morph/></transition>"));
+    }
+
+    #[test]
+    fn missing_object_and_invalid_xml_report_errors() {
+        let mut edits = SlideEdits::default();
+        edits.deleted.insert("8".into());
+        assert!(patch_slide_xml(XML, &edits).is_err());
+        assert!(patch_slide_xml("<incomplete", &edits).is_err());
+    }
 }

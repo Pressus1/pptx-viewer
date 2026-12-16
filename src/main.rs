@@ -1,5 +1,7 @@
 mod canvas;
+mod confirm;
 mod font_store;
+mod navigator;
 mod ooxml;
 
 use std::collections::HashMap;
@@ -12,9 +14,14 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use canvas::{dump_slide_ppm, render_slide_banded, slide_viewport, OverlayOpts};
+use canvas::{
+    dump_slide_ppm, render_navigator_banded, render_slide_banded, slide_viewport,
+    control_at, stage_height, Control, OverlayOpts,
+};
+use confirm::{Choice, Dialog, Request};
 use font_store::FontPaths;
-use ooxml::{DeckIndex, SlideEdits};
+use navigator::{Action, Layout, Navigator};
+use ooxml::{DeckIndex, SlideEdits, SlideScene};
 
 // Standard X11 keysyms (zero libxkbcommon dependency!)
 const XK_BACKSPACE: u32 = 0xff08;
@@ -31,6 +38,21 @@ const XK_PAGE_DOWN: u32 = 0xff56;
 const XK_END: u32 = 0xff57;
 const XK_F11: u32 = 0xffc8;
 const XK_SPACE: u32 = 0x0020;
+
+fn mapped_symbol(row: &[u32], state: KeyButMask) -> u32 {
+    // Core X11 can report the second layout as Mode_switch (Mod5) rather
+    // than an XKB group. Never let a missing column read the next keycode.
+    let xkb_group = ((u16::from(state) >> 13) & 3) as usize;
+    let group = xkb_group.max(usize::from(state.contains(KeyButMask::MOD5)));
+    let get = |i| row.get(i).copied().filter(|&s| s != 0);
+    let base = get(group * 2).or_else(|| get(0)).unwrap_or(0);
+    let shifted = get(group * 2 + 1).or_else(|| get(1)).unwrap_or(base);
+    let shift = state.contains(KeyButMask::SHIFT);
+    let caps = state.contains(KeyButMask::LOCK)
+        && keysym_to_char(base).is_some_and(char::is_alphabetic);
+    let keypad = (0xffb0..=0xffb9).contains(&shifted) && state.contains(KeyButMask::MOD2);
+    if shift ^ caps ^ keypad { shifted } else { base }
+}
 
 fn keysym_to_char(sym: u32) -> Option<char> {
     if (0x0020..=0x007e).contains(&sym) {
@@ -115,7 +137,41 @@ fn print_usage() {
     eprintln!("pptx-viewer — ультралёгкий автономный просмотрщик и мини-редактор .pptx (Pure Rust, 0 зависимостей)");
     eprintln!("Использование:");
     eprintln!("  pptx-viewer <file.pptx>");
+    eprintln!("  pptx-viewer <file.pptx> --outline");
+    eprintln!("  pptx-viewer <file.pptx> --find <текст или номер>");
     eprintln!("  pptx-viewer <file.pptx> --dump-ppm <slide_1based> <out.ppm>");
+    eprintln!("G / Ctrl+F: поиск по тексту или номеру · N: заметки · H: помощь");
+}
+
+fn run_headless(deck: &DeckIndex, args: &[String]) -> Result<(), String> {
+    match args[0].as_str() {
+        "--dump-ppm" if args.len() == 3 => {
+            let slide = args[1].parse::<usize>().ok()
+                .filter(|n| (1..=deck.slide_paths.len()).contains(n))
+                .ok_or_else(|| format!("Номер слайда должен быть от 1 до {}", deck.slide_paths.len()))?;
+            dump_slide_ppm(deck, slide - 1, &FontPaths::discover(), 1280, 720, args[2].as_ref())
+        }
+        "--outline" if args.len() == 1 => print_outline(deck, ""),
+        "--find" if args.len() == 2 && !args[1].trim().is_empty() => print_outline(deck, &args[1]),
+        _ => {
+            print_usage();
+            Err("Проверьте параметры запуска".into())
+        }
+    }
+}
+
+fn print_outline(deck: &DeckIndex, query: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut navigator = Navigator::new(deck.outline(&HashMap::new())?, 0);
+    navigator.set_query(query);
+    if navigator.count() == 0 {
+        return Err("Ничего не найдено".into());
+    }
+    let mut out = std::io::stdout().lock();
+    for (slide, row) in navigator.matches() {
+        writeln!(out, "{}\t{}", slide + 1, row.title).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn toggle_fullscreen(
@@ -151,6 +207,34 @@ struct HitBox {
     plain_text: Option<String>,
 }
 
+#[derive(Default)]
+struct ViewState {
+    show_hud: bool,
+    show_notes: bool,
+    show_help: bool,
+    notes_scroll: usize,
+    navigator: Option<Navigator>,
+    pending: Option<Request>,
+}
+
+impl ViewState {
+    fn search(
+        &mut self,
+        deck: &DeckIndex,
+        edits: &HashMap<usize, SlideEdits>,
+        current: usize,
+    ) -> Option<String> {
+        self.show_help = false;
+        match deck.outline(edits) {
+            Ok(rows) => {
+                self.navigator = Some(Navigator::new(rows, current));
+                None
+            }
+            Err(err) => Some(format!("Ошибка поиска: {err}")),
+        }
+    }
+}
+
 fn render_to_pixmap(
     conn: &RustConnection,
     pixmap: Pixmap,
@@ -162,17 +246,33 @@ fn render_to_pixmap(
     slide_idx: usize,
     win_w: u16,
     win_h: u16,
-    show_hud: bool,
-    show_notes: bool,
-    show_help: bool,
+    view: &mut ViewState,
     edit_mode: bool,
     editing_text: bool,
     selected_id: Option<&str>,
     status_msg: Option<&str>,
 ) -> Vec<HitBox> {
-    let Ok(mut scene) = deck.load_slide(slide_idx, show_notes) else {
-        return Vec::new();
+    let put = |y0, bh, bgrx: &[u8]| {
+        let _ = conn.put_image(
+            ImageFormat::Z_PIXMAP, pixmap, gc, win_w, bh, 0, y0 as i16, 0, depth, bgrx,
+        );
     };
+    if let Some(nav) = &view.navigator {
+        render_navigator_banded(font_paths, nav, &deck.title, win_w as usize, win_h as usize, put);
+        return Vec::new();
+    }
+    // On a missing/broken part, replace the previous pixmap rather than leaving
+    // an old slide (or the navigator) on screen as if it were the chosen slide.
+    let mut load_error = None;
+    let mut scene = deck.load_slide(slide_idx, view.show_notes).unwrap_or_else(|err| {
+        load_error = Some(format!("Ошибка чтения слайда: {err}"));
+        SlideScene {
+            bg_color: [25, 37, 55],
+            elements: Vec::new(),
+            transition_label: None,
+            notes: String::new(),
+        }
+    });
     if let Some(ed) = edits {
         scene.apply_edits(ed);
     }
@@ -216,37 +316,26 @@ fn render_to_pixmap(
     let overlay = OverlayOpts {
         slide_idx,
         total_slides: deck.slide_paths.len(),
-        show_hud,
-        show_notes,
-        show_help,
+        show_hud: view.show_hud,
+        show_notes: view.show_notes,
+        show_help: view.show_help,
+        notes_scroll: view.notes_scroll,
+        pending: view.pending,
         edit_mode,
         editing_text,
         selected_id,
-        status_msg,
+        status_msg: load_error.as_deref().or(status_msg),
         transition_label: scene.transition_label.as_deref(),
         notes: &scene.notes,
     };
-    render_slide_banded(
+    view.notes_scroll = render_slide_banded(
         deck,
         &scene,
         font_paths,
         win_w as usize,
         win_h as usize,
         &overlay,
-        |y0, bh, bgrx| {
-            let _ = conn.put_image(
-                ImageFormat::Z_PIXMAP,
-                pixmap,
-                gc,
-                win_w,
-                bh,
-                0,
-                y0 as i16,
-                0,
-                depth,
-                bgrx,
-            );
-        },
+        put,
     );
     hitboxes
 }
@@ -266,17 +355,14 @@ fn main() {
             process::exit(1);
         }
     };
-    let font_paths = FontPaths::discover();
-
-    if args.len() >= 5 && args[2] == "--dump-ppm" {
-        let slide_num: usize = args[3].parse::<usize>().unwrap_or(1).saturating_sub(1);
-        let out_path = PathBuf::from(&args[4]);
-        if let Err(e) = dump_slide_ppm(&deck, slide_num, &font_paths, 1280, 720, &out_path) {
-            eprintln!("Ошибка рендера: {e}");
+    if args.len() > 2 {
+        if let Err(e) = run_headless(&deck, &args[2..]) {
+            eprintln!("Ошибка: {e}");
             process::exit(1);
         }
         return;
     }
+    let font_paths = FontPaths::discover();
 
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
@@ -351,32 +437,13 @@ fn main() {
 
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
-    let kmap = conn
-        .get_keyboard_mapping(min_kc, max_kc - min_kc + 1)
-        .unwrap()
-        .reply()
-        .unwrap();
-    let syms_per_kc = kmap.keysyms_per_keycode as usize;
-    let keysym_for = |keycode: u8, state: KeyButMask| -> u32 {
-        if keycode < min_kc || syms_per_kc == 0 {
-            return 0;
-        }
-        let base = (keycode - min_kc) as usize * syms_per_kc;
-        let shift = state.contains(KeyButMask::SHIFT) ^ state.contains(KeyButMask::LOCK);
-        // X11 group 2 (Russian layout when active via ISO_Next_Group) uses bits 13..14 in state
-        let group = ((u16::from(state) >> 13) & 0x3) as usize;
-        let col = group * 2 + usize::from(shift);
-        let sym = kmap.keysyms.get(base + col).copied().unwrap_or(0);
-        if sym != 0 {
-            return sym;
-        }
-        let fallback_col = usize::from(shift);
-        let sym2 = kmap.keysyms.get(base + fallback_col).copied().unwrap_or(0);
-        if sym2 != 0 {
-            sym2
-        } else {
-            kmap.keysyms.get(base).copied().unwrap_or(0)
-        }
+    let read_mapping = || {
+        conn.get_keyboard_mapping(min_kc, max_kc - min_kc + 1)
+            .ok()?.reply().ok()
+    };
+    let Some(mut kmap) = read_mapping() else {
+        eprintln!("Не удалось прочитать раскладку клавиатуры X11");
+        process::exit(1);
     };
 
     let mut pixmap = conn.generate_id().unwrap();
@@ -384,9 +451,7 @@ fn main() {
 
     let mut slide_idx: usize = 0;
     let mut fullscreen = false;
-    let mut show_hud = true;
-    let mut show_notes = false;
-    let mut show_help = false;
+    let mut view = ViewState { show_hud: true, ..ViewState::default() };
 
     // Minimal Edit Mode state (no font/style bloat — strictly move, delete, plain text, save!)
     let mut edit_mode = false;
@@ -407,9 +472,7 @@ fn main() {
         slide_idx,
         win_w,
         win_h,
-        show_hud,
-        show_notes,
-        show_help,
+        &mut view,
         edit_mode,
         editing_text,
         selected_id.as_deref(),
@@ -425,8 +488,19 @@ fn main() {
         };
         let mut need_rerender = false;
         let mut need_resize = false;
+        let previous = slide_idx;
+        let stage = stage_height(win_h as usize, view.show_notes);
+        let mut navigation = None;
+        let mut request = None;
+        let mut choice = None;
+        let mut save = false;
 
         match ev {
+            Event::MappingNotify(e) if e.request == Mapping::KEYBOARD => {
+                if let Some(new_map) = read_mapping() {
+                    kmap = new_map;
+                }
+            }
             Event::Expose(e) => {
                 let _ = conn.copy_area(pixmap, win, gc, e.x as i16, e.y as i16, e.x as i16, e.y as i16, e.width, e.height);
                 let _ = conn.flush();
@@ -440,14 +514,47 @@ fn main() {
                 }
             }
             Event::ClientMessage(e) => {
-                if e.data.as_data32()[0] == wm_delete {
-                    break;
+                if e.type_ == wm_protocols && e.data.as_data32()[0] == wm_delete {
+                    request = Some(Request::Quit);
                 }
             }
             Event::ButtonPress(e) => {
+                let button = if e.detail == 1 && view.show_hud && !view.show_notes
+                    && !edit_mode && status_msg.is_none()
+                {
+                    control_at(win_w, win_h, e.event_x, e.event_y)
+                } else {
+                    None
+                };
                 status_msg = None;
-                if edit_mode && e.detail == 1 {
-                    let (ox, oy, emu_to_px) = slide_viewport(&deck, win_w as usize, win_h as usize);
+                if view.pending.is_some() {
+                    if e.detail == 1 {
+                        let dialog = Dialog::new(f32::from(win_w), f32::from(win_h));
+                        choice = dialog.click(e.event_x, e.event_y);
+                    }
+                } else if let Some(nav) = view.navigator.as_mut() {
+                    let layout = Layout::new(win_w as usize, win_h as usize);
+                    navigation = Some(nav.mouse(e.detail, e.event_x, e.event_y, &layout));
+                } else if view.show_help {
+                    view.show_help = false;
+                    need_rerender = true;
+                } else if let Some(control) = button {
+                    match control {
+                        Control::Search => status_msg = view.search(&deck, &all_edits, slide_idx),
+                        Control::Notes => view.show_notes = true,
+                        Control::Help => view.show_help = true,
+                    }
+                    need_rerender = true;
+                } else if view.show_notes && i32::from(e.event_y) >= stage as i32 {
+                    // A wheel event over the drawer must never advance the slide.
+                    match e.detail {
+                        4 => view.notes_scroll = view.notes_scroll.saturating_sub(3),
+                        5 => view.notes_scroll = view.notes_scroll.saturating_add(3),
+                        _ => {}
+                    }
+                    need_rerender = true;
+                } else if edit_mode && e.detail == 1 {
+                    let (ox, oy, emu_to_px) = slide_viewport(&deck, win_w as usize, stage);
                     let sx = (e.event_x as f32 - ox) / emu_to_px;
                     let sy = (e.event_y as f32 - oy) / emu_to_px;
                     // Hit-test topmost element first
@@ -497,7 +604,7 @@ fn main() {
             Event::MotionNotify(e) => {
                 if edit_mode {
                     if let Some((ref id, start_mx, start_my, orig_x, orig_y)) = drag_state {
-                        let (_, _, emu_to_px) = slide_viewport(&deck, win_w as usize, win_h as usize);
+                        let (_, _, emu_to_px) = slide_viewport(&deck, win_w as usize, stage);
                         let dx = (e.event_x as f32 - start_mx) / emu_to_px;
                         let dy = (e.event_y as f32 - start_my) / emu_to_px;
                         all_edits
@@ -517,14 +624,26 @@ fn main() {
             Event::KeyPress(e) => {
                 status_msg = None;
                 let ctrl = e.state.contains(KeyButMask::CONTROL);
-                let sym = keysym_for(e.detail, e.state);
+                let per_key = kmap.keysyms_per_keycode as usize;
+                let Some(index) = e.detail.checked_sub(min_kc) else { continue };
+                let start = index as usize * per_key;
+                let Some(row) = kmap.keysyms.get(start..start + per_key) else { continue };
+                let sym = mapped_symbol(row, e.state);
 
-                // Inline plain-text editing mode
-                if edit_mode && editing_text {
+                // Search and inline editing consume printable keys before shortcuts.
+                if view.pending.is_some() {
+                    choice = confirm::key(sym, ctrl);
+                } else if let Some(nav) = view.navigator.as_mut() {
+                    let layout = Layout::new(win_w as usize, win_h as usize);
+                    navigation = Some(nav.key(sym, ctrl, layout.rows));
+                } else if edit_mode && editing_text && !ctrl {
                     if sym == XK_ESCAPE {
                         editing_text = false;
                         need_rerender = true;
                     } else if let Some(ref sel) = selected_id {
+                        if !matches!(sym, XK_RETURN | XK_BACKSPACE) && keysym_to_char(sym).is_none() {
+                            continue;
+                        }
                         let entry = all_edits.entry(slide_idx).or_default();
                         let cur = entry
                             .text_overrides
@@ -553,19 +672,25 @@ fn main() {
                             }
                         }
                     }
-                } else if ctrl && (sym == 0x0073 || sym == 0x0053 || sym == 0x06d9 || sym == 0x06f9) {
-                    // Ctrl+S (Latin or Russian layout 'ы') -> Save to .pptx!
-                    match deck.save_edits(&all_edits) {
-                        Ok(()) => {
-                            all_edits.clear();
-                            status_msg = Some("Сохранено в .pptx".to_string());
-                        }
-                        Err(err) => {
-                            status_msg = Some(format!("Ошибка: {err}"));
-                        }
-                    }
+                } else if (ctrl && !editing_text && matches!(sym, 0x0066 | 0x0046 | 0x06c1 | 0x06e1))
+                    || (!ctrl && matches!(sym, 0x0067 | 0x0047 | 0x06d0 | 0x06f0 | 0x002f))
+                {
+                    // Ctrl+F, G or /; also the corresponding Russian keyboard positions.
+                    drag_state = None;
+                    status_msg = view.search(&deck, &all_edits, slide_idx);
                     need_rerender = true;
-                } else {
+                } else if view.show_notes && e.state.contains(KeyButMask::SHIFT)
+                    && matches!(sym, XK_UP | XK_DOWN)
+                {
+                    view.notes_scroll = if sym == XK_UP {
+                        view.notes_scroll.saturating_sub(1)
+                    } else {
+                        view.notes_scroll.saturating_add(1)
+                    };
+                    need_rerender = true;
+                } else if confirm::save_shortcut(sym, ctrl) {
+                    save = true;
+                } else if !ctrl {
                     match sym {
                         0x0065 | 0x0045 | 0x06d5 | 0x06f5 => {
                             // 'e' / 'E' (or Russian 'у') — toggle Edit Mode
@@ -577,19 +702,7 @@ fn main() {
                             }
                             need_rerender = true;
                         }
-                        0x0077 | 0x0057 if edit_mode => {
-                            // 'w' / 'W' shortcut to save in Edit Mode
-                            match deck.save_edits(&all_edits) {
-                                Ok(()) => {
-                                    all_edits.clear();
-                                    status_msg = Some("Сохранено в .pptx".to_string());
-                                }
-                                Err(err) => {
-                                    status_msg = Some(format!("Ошибка: {err}"));
-                                }
-                            }
-                            need_rerender = true;
-                        }
+                        0x0077 | 0x0057 | 0x06c3 | 0x06e3 if edit_mode => save = true,
                         XK_DELETE | XK_BACKSPACE if edit_mode && selected_id.is_some() => {
                             if let Some(sel) = selected_id.take() {
                                 all_edits.entry(slide_idx).or_default().deleted.insert(sel);
@@ -642,54 +755,49 @@ fn main() {
                                 need_rerender = true;
                             }
                         }
-                        0x0066 | 0x0046 | XK_F11 => {
+                        0x0066 | 0x0046 | 0x06c1 | 0x06e1 | XK_F11 => {
                             fullscreen = !fullscreen;
-                            show_hud = !fullscreen;
+                            view.show_hud = !fullscreen;
                             toggle_fullscreen(&conn, win, root, wm_state, wm_fullscreen, fullscreen);
                             need_rerender = true;
                         }
-                        0x006e | 0x004e => {
-                            show_notes = !show_notes;
+                        0x006e | 0x004e | 0x06d4 | 0x06f4 => {
+                            drag_state = None;
+                            view.show_notes = !view.show_notes;
                             need_rerender = true;
                         }
-                        0x0069 | 0x0049 => {
-                            show_hud = !show_hud;
+                        0x0069 | 0x0049 | 0x06db | 0x06fb => {
+                            view.show_hud = !view.show_hud;
                             need_rerender = true;
                         }
-                        0x0068 | 0x0048 | 0x003f => {
-                            show_help = !show_help;
+                        0x0068 | 0x0048 | 0x003f | 0x06d2 | 0x06f2 => {
+                            drag_state = None;
+                            view.show_help = !view.show_help;
                             need_rerender = true;
                         }
-                        0x0072 | 0x0052 => {
-                            if let Ok(reloaded) = DeckIndex::open(&path) {
-                                deck = reloaded;
-                                all_edits.clear();
-                                selected_id = None;
-                                if slide_idx >= deck.slide_paths.len() {
-                                    slide_idx = deck.slide_paths.len().saturating_sub(1);
-                                }
-                                need_rerender = true;
-                            }
-                        }
+                        0x0072 | 0x0052 | 0x06cb | 0x06eb => request = Some(Request::Reload),
                         XK_ESCAPE => {
-                            if show_help {
-                                show_help = false;
+                            if view.show_help {
+                                view.show_help = false;
                                 need_rerender = true;
                             } else if edit_mode {
                                 edit_mode = false;
                                 selected_id = None;
                                 drag_state = None;
                                 need_rerender = true;
+                            } else if view.show_notes {
+                                view.show_notes = false;
+                                need_rerender = true;
                             } else if fullscreen {
                                 fullscreen = false;
-                                show_hud = true;
+                                view.show_hud = true;
                                 toggle_fullscreen(&conn, win, root, wm_state, wm_fullscreen, false);
                                 need_rerender = true;
                             } else {
-                                break;
+                                request = Some(Request::Quit);
                             }
                         }
-                        0x0071 | 0x0051 => break,
+                        0x0071 | 0x0051 | 0x06ca | 0x06ea => request = Some(Request::Quit),
                         _ => {}
                     }
                 }
@@ -697,6 +805,73 @@ fn main() {
             _ => {}
         }
 
+        if let Some(decision) = choice {
+            let pending = view.pending.take();
+            if decision != Choice::Cancel {
+                request = pending;
+                save = decision == Choice::Save;
+            }
+            need_rerender = true;
+        }
+
+        if save {
+            editing_text = false;
+            drag_state = None;
+            match deck.save_edits(&all_edits) {
+                Ok(()) => {
+                    all_edits.clear();
+                    status_msg = Some("Сохранено в .pptx".to_string());
+                }
+                Err(err) => {
+                    // A failed save must never complete a pending quit or reload.
+                    request = None;
+                    status_msg = Some(format!("Ошибка сохранения: {err}"));
+                }
+            }
+            need_rerender = true;
+        }
+
+        if let Some(action) = request {
+            let dirty = all_edits.values().any(|edits| !edits.is_empty());
+            if dirty && choice != Some(Choice::Discard) {
+                drag_state = None;
+                view.navigator = None;
+                view.show_help = false;
+                view.pending = Some(action);
+            } else if action == Request::Quit {
+                break;
+            } else {
+                match DeckIndex::open(&path) {
+                    Ok(reloaded) => {
+                        deck = reloaded;
+                        all_edits.clear();
+                        selected_id = None;
+                        drag_state = None;
+                        editing_text = false;
+                        view.notes_scroll = 0;
+                        slide_idx = slide_idx.min(deck.slide_paths.len() - 1);
+                    }
+                    Err(err) => status_msg = Some(format!("Ошибка загрузки: {err}")),
+                }
+            }
+            need_rerender = true;
+        }
+
+        if let Some(action) = navigation {
+            if let Action::Go(index) = action {
+                slide_idx = index;
+            }
+            if action != Action::Stay {
+                view.navigator = None;
+            }
+            need_rerender = true;
+        }
+        if slide_idx != previous {
+            view.notes_scroll = 0;
+            drag_state = None;
+            selected_id = None;
+            editing_text = false;
+        }
         if need_resize {
             let _ = conn.free_pixmap(pixmap);
             pixmap = conn.generate_id().unwrap();
@@ -714,9 +889,7 @@ fn main() {
                 slide_idx,
                 win_w,
                 win_h,
-                show_hud,
-                show_notes,
-                show_help,
+                &mut view,
                 edit_mode,
                 editing_text,
                 selected_id.as_deref(),
@@ -729,4 +902,25 @@ fn main() {
 
     let _ = conn.free_pixmap(pixmap);
     let _ = conn.free_gc(gc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_xkb_and_core_layout_state_translate_russian_letters() {
+        let row = [0x006a, 0x004a, 0x06cf, 0x06ef];
+        for layout in [KeyButMask::MOD5, KeyButMask::from(1u16 << 13)] {
+            assert_eq!(keysym_to_char(mapped_symbol(&row, layout)), Some('о'));
+            assert_eq!(keysym_to_char(mapped_symbol(&row, layout | KeyButMask::SHIFT)), Some('О'));
+            assert_eq!(mapped_symbol(&[XK_DOWN], layout), XK_DOWN);
+        }
+    }
+
+    #[test]
+    fn typing_slide_numbers_with_caps_or_num_lock() {
+        assert_eq!(mapped_symbol(&[49, 33], KeyButMask::LOCK), 49);
+        assert_eq!(mapped_symbol(&[0xff9c, 0xffb1], KeyButMask::MOD2), 0xffb1);
+    }
 }

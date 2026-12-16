@@ -1,3 +1,6 @@
+mod chrome;
+pub use chrome::{control_at, render_navigator_banded, stage_height, Control};
+
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -15,6 +18,8 @@ pub struct OverlayOpts<'a> {
     pub total_slides: usize,
     pub show_hud: bool,
     pub show_notes: bool,
+    pub notes_scroll: usize,
+    pub pending: Option<crate::confirm::Request>,
     pub show_help: bool,
     pub edit_mode: bool,
     pub editing_text: bool,
@@ -762,6 +767,42 @@ fn draw_span(band: &mut Band<'_>, span: &PositionedSpan, fonts: &mut RenderFonts
     }
 }
 
+fn render_bands(
+    win_w: usize,
+    win_h: usize,
+    bg: Color,
+    mut draw: impl FnMut(Band<'_>),
+    mut on_band: impl FnMut(u16, u16, &[u8]),
+) {
+    if win_w == 0 || win_h == 0 {
+        return;
+    }
+    // Keep each band strictly <= 200 KB so PutImage NEVER overflows X11 max request size
+    // and our strip buffer stays tiny even on 4K monitors!
+    let band_h = (200_000 / (win_w * 4).max(4)).clamp(1, 64);
+    let mut band_buf = vec![0u8; win_w * band_h * 4];
+
+    let mut y0 = 0usize;
+    while y0 < win_h {
+        let bh = (win_h - y0).min(band_h);
+        let slice = &mut band_buf[..win_w * bh * 4];
+
+        for px in slice.chunks_exact_mut(4) {
+            px.copy_from_slice(&[bg[2], bg[1], bg[0], bg[3]]);
+        }
+
+        draw(Band {
+            w: win_w,
+            y0: y0 as i32,
+            h: bh,
+            buf: slice,
+        });
+
+        on_band(y0 as u16, bh as u16, slice);
+        y0 += bh;
+    }
+}
+
 /// Renders an entire slide band-by-band (each band <= 200 KB!), invoking `on_band(y0, band_h, bgrx_bytes)`.
 /// All fonts, scaled pictures, layout spans, and strip buffers are dropped right when this function returns!
 pub fn render_slide_banded<F>(
@@ -771,16 +812,16 @@ pub fn render_slide_banded<F>(
     win_w: usize,
     win_h: usize,
     overlay: &OverlayOpts<'_>,
-    mut on_band: F,
-) where
+    on_band: F,
+) -> usize where
     F: FnMut(u16, u16, &[u8]),
 {
     if win_w == 0 || win_h == 0 {
-        return;
+        return 0;
     }
 
     // Fit slide aspect ratio cleanly inside window with dark letterbox bars
-    let (ox, oy, emu_to_px) = slide_viewport(deck, win_w, win_h);
+    let (ox, oy, emu_to_px) = slide_viewport(deck, win_w, stage_height(win_h, overlay.show_notes));
     let slide_px_w = deck.slide_w_emu * emu_to_px;
     let slide_px_h = deck.slide_h_emu * emu_to_px;
     // 1 pt = 12700 EMU
@@ -857,157 +898,8 @@ pub fn render_slide_banded<F>(
         }
     }
 
-    // Prepare optional overlay text spans (HUD, Notes, Help)
-    let mut overlay_spans: Vec<PositionedSpan> = Vec::new();
-    let notes_h = if overlay.show_notes {
-        (win_h as f32 * 0.30).clamp(110.0, 260.0)
-    } else {
-        0.0
-    };
-    if overlay.show_notes {
-        let header = format!(
-            "Заметки докладчика — слайд {:02} / {:02}   (N — скрыть)",
-            overlay.slide_idx + 1,
-            overlay.total_slides
-        );
-        let body = if overlay.notes.is_empty() {
-            "Для этого слайда заметок нет."
-        } else {
-            overlay.notes
-        };
-        let ny = win_h as f32 - notes_h;
-        overlay_spans.push(PositionedSpan {
-            text: header,
-            x: 20.0,
-            y_baseline: ny + 22.0,
-            y_top: ny + 6.0,
-            y_bottom: ny + 30.0,
-            px_size: 13.0,
-            tracking_px: 0.0,
-            family: FontFamily::Sans,
-            bold: true,
-            underline: false,
-            color: [224, 146, 120, 255],
-        });
-        let max_w = (win_w as f32 - 40.0).max(100.0);
-        let mut cy = ny + 44.0;
-        let line_h = 19.0_f32;
-        for para in body.lines() {
-            if cy > win_h as f32 - 10.0 {
-                break;
-            }
-            let mut cur = String::new();
-            for word in para.split(' ') {
-                let cand = if cur.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{cur} {word}")
-                };
-                if !cur.is_empty()
-                    && measure_text(&mut fonts, &cand, FontFamily::Sans, false, 13.5, 0.0) > max_w
-                {
-                    overlay_spans.push(PositionedSpan {
-                        text: cur,
-                        x: 20.0,
-                        y_baseline: cy,
-                        y_top: cy - 14.0,
-                        y_bottom: cy + 6.0,
-                        px_size: 13.5,
-                        tracking_px: 0.0,
-                        family: FontFamily::Sans,
-                        bold: false,
-                        underline: false,
-                        color: [238, 238, 235, 255],
-                    });
-                    cy += line_h;
-                    cur = word.to_string();
-                } else {
-                    cur = cand;
-                }
-                if cy > win_h as f32 - 10.0 {
-                    break;
-                }
-            }
-            if !cur.is_empty() && cy <= win_h as f32 - 10.0 {
-                overlay_spans.push(PositionedSpan {
-                    text: cur,
-                    x: 20.0,
-                    y_baseline: cy,
-                    y_top: cy - 14.0,
-                    y_bottom: cy + 6.0,
-                    px_size: 13.5,
-                    tracking_px: 0.0,
-                    family: FontFamily::Sans,
-                    bold: false,
-                    underline: false,
-                    color: [238, 238, 235, 255],
-                });
-                cy += line_h + 4.0;
-            }
-        }
-    }
-
-    let hud_text = if overlay.edit_mode {
-        let mut s = if overlay.editing_text {
-            "✎ ВВОД ТЕКСТА · Enter: перенос · Esc: готово".to_string()
-        } else {
-            format!(
-                "✎ РЕДАКТОР {:02}/{:02} · перетащить: двигать · Enter: текст · Del: удалить · Ctrl+S: сохранить · E: выход",
-                overlay.slide_idx + 1,
-                overlay.total_slides
-            )
-        };
-        if let Some(msg) = overlay.status_msg {
-            s.push_str("  [");
-            s.push_str(msg);
-            s.push(']');
-        }
-        Some(s)
-    } else if overlay.show_hud && !overlay.show_notes {
-        let mut s = format!("{:02} / {:02}", overlay.slide_idx + 1, overlay.total_slides);
-        if let Some(tr) = overlay.transition_label {
-            s.push_str("  ·  ");
-            s.push_str(tr);
-        }
-        if let Some(msg) = overlay.status_msg {
-            s.push_str("  ·  ");
-            s.push_str(msg);
-        }
-        s.push_str("  ·  E: правка · H: помощь");
-        Some(s)
-    } else {
-        None
-    };
-    let hud_w = hud_text
-        .as_ref()
-        .map(|s| measure_text(&mut fonts, s, FontFamily::Sans, false, 12.5, 0.0) + 22.0)
-        .unwrap_or(0.0);
-
-    // Keep each band strictly <= 200 KB so PutImage NEVER overflows X11 max request size
-    // and our strip buffer stays tiny even on 4K monitors!
-    let band_h = (200_000 / (win_w * 4).max(4)).clamp(1, 64);
-    let mut band_buf = vec![0u8; win_w * band_h * 4];
-
-    let mut y0 = 0usize;
-    while y0 < win_h {
-        let bh = (win_h - y0).min(band_h);
-        let slice = &mut band_buf[..win_w * bh * 4];
-
-        // Fill letterbox background (#121316)
-        for px in slice.chunks_exact_mut(4) {
-            px[0] = 22;
-            px[1] = 19;
-            px[2] = 18;
-            px[3] = 255;
-        }
-
-        let mut band = Band {
-            w: win_w,
-            y0: y0 as i32,
-            h: bh,
-            buf: slice,
-        };
-
+    let (chrome, offset) = chrome::Chrome::slide(&mut fonts, overlay, win_w, win_h);
+    render_bands(win_w, win_h, [18, 19, 22, 255], |mut band| {
         // Slide canvas background
         band.fill_rect(
             ox,
@@ -1164,78 +1056,9 @@ pub fn render_slide_banded<F>(
             }
         }
 
-        // Optional translucent Speaker Notes drawer
-        if overlay.show_notes {
-            let ny = win_h as f32 - notes_h;
-            band.fill_rect(0.0, ny, win_w as f32, notes_h, [18, 20, 24, 232]);
-            band.fill_rect(0.0, ny, win_w as f32, 2.0, [155, 67, 47, 255]);
-            for sp in &overlay_spans {
-                draw_span(&mut band, sp, &mut fonts);
-            }
-        }
-
-        // Optional discreet HUD pill (bottom-right)
-        if let Some(ht) = &hud_text {
-            let hx = (win_w as f32 - hud_w - 14.0).max(8.0);
-            let hy = (win_h as f32 - 34.0).max(8.0);
-            band.fill_round_rect(hx, hy, hud_w, 24.0, 6.0, [20, 22, 26, 205]);
-            let sp = PositionedSpan {
-                text: ht.clone(),
-                x: hx + 11.0,
-                y_baseline: hy + 16.5,
-                y_top: hy + 2.0,
-                y_bottom: hy + 24.0,
-                px_size: 12.5,
-                tracking_px: 0.0,
-                family: FontFamily::Sans,
-                bold: false,
-                underline: false,
-                color: [235, 232, 224, 255],
-            };
-            draw_span(&mut band, &sp, &mut fonts);
-        }
-
-        // Optional Help overlay (H key)
-        if overlay.show_help {
-            let bw = 440.0_f32.min(win_w as f32 - 32.0);
-            let bh_box = 280.0_f32;
-            let bx = (win_w as f32 - bw) * 0.5;
-            let by = (win_h as f32 - bh_box) * 0.5;
-            band.fill_round_rect(bx, by, bw, bh_box, 10.0, [18, 20, 25, 240]);
-            let lines = [
-                ("PPTX Viewer — управление", true, [224, 146, 120, 255]),
-                ("← / → / Пробел / клик — слайды", false, [238, 238, 235, 255]),
-                ("Home / End / 1–9 — переход к слайду", false, [238, 238, 235, 255]),
-                ("F / F11 — полноэкранный показ", false, [238, 238, 235, 255]),
-                ("N — заметки докладчика · I — скрыть HUD", false, [238, 238, 235, 255]),
-                ("E — режим правки (двигать / текст / удалить)", false, [238, 238, 235, 255]),
-                ("  ↳ перетащить: двигать фото/текст/фигуру", false, [195, 210, 195, 255]),
-                ("  ↳ Enter: править текст · Del: удалить", false, [195, 210, 195, 255]),
-                ("  ↳ Ctrl+S (или W): сохранить в .pptx", false, [195, 210, 195, 255]),
-                ("R — перечитать · H — помощь · Q/Esc — выход", false, [185, 185, 180, 255]),
-            ];
-            for (i, (txt, bold, col)) in lines.iter().enumerate() {
-                let ly = by + 32.0 + i as f32 * 24.5;
-                let sp = PositionedSpan {
-                    text: (*txt).to_string(),
-                    x: bx + 22.0,
-                    y_baseline: ly,
-                    y_top: ly - 15.0,
-                    y_bottom: ly + 6.0,
-                    px_size: if *bold { 15.0 } else { 13.5 },
-                    tracking_px: 0.0,
-                    family: FontFamily::Sans,
-                    bold: *bold,
-                    underline: false,
-                    color: *col,
-                };
-                draw_span(&mut band, &sp, &mut fonts);
-            }
-        }
-
-        on_band(y0 as u16, bh as u16, band.buf);
-        y0 += bh;
-    }
+        chrome.paint(&mut band, &mut fonts);
+    }, on_band);
+    offset
 }
 
 /// Utility for offline visual verification (writes raw PPM P6 — 0 extra dependencies).
@@ -1249,14 +1072,26 @@ pub fn dump_slide_ppm(
 ) -> Result<(), String> {
     use std::io::Write;
     let scene = deck.load_slide(slide_idx, false)?;
+    // Do not truncate the presentation itself (including a hardlink or a
+    // symlink to it) when the wrong path is passed as an export destination.
+    #[cfg(unix)]
+    if let (Ok(src), Ok(dest)) = (deck.path.metadata(), out_path.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        if src.dev() == dest.dev() && src.ino() == dest.ino() {
+            return Err("Файл экспорта совпадает с презентацией".into());
+        }
+    }
     let mut f = File::create(out_path).map_err(|e| e.to_string())?;
     write!(f, "P6\n{w} {h}\n255\n").map_err(|e| e.to_string())?;
     let mut rgb_row = Vec::with_capacity(w * 3);
+    let mut written = Ok(());
     let overlay = OverlayOpts {
         slide_idx,
         total_slides: deck.slide_paths.len(),
         show_hud: false,
         show_notes: false,
+        notes_scroll: 0,
+        pending: None,
         show_help: false,
         edit_mode: false,
         editing_text: false,
@@ -1272,7 +1107,9 @@ pub fn dump_slide_ppm(
             rgb_row.push(px[1]);
             rgb_row.push(px[0]);
         }
-        let _ = f.write_all(&rgb_row);
+        if written.is_ok() {
+            written = f.write_all(&rgb_row);
+        }
     });
-    Ok(())
+    written.and_then(|_| f.flush()).map_err(|e| e.to_string())
 }
